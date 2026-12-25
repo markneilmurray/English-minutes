@@ -842,7 +842,7 @@ const Y2_SUFFIX_WORDS = [
 
 /* ============================ PRESCHOOL DATA ============================ */
 // Phase 2 letters (in teaching order)
-const PHASE2 = "satpinmdgockubelfhrss".split("");
+const PHASE2 = "satpinmdgockubelfhr".split("");
 
 // Example words demonstrating each pure phonic sound. We use example-word audio cues
 // because TTS engines reliably mispronounce isolated phoneme strings (saying "A" for "ah",
@@ -1528,6 +1528,186 @@ function qYear2Suffix(rng, used) {
   };
 }
 
+/* ============================ TRICKY WORDS ============================ */
+// Spellings the child gets wrong come back on later days until spelt right on three
+// separate days. Stored on the profile: { word: { misses, right, due, lastRight, wrote } }.
+const TRICKY_TYPES = ["spell", "spell_hfw", "spell_suffix", "spell_missing", "cew_missing"];
+const TRICKY_MASTERED = 3;
+const addDaysISO = (iso, n) => {
+  const d = new Date(iso + "T00:00:00"); d.setDate(d.getDate() + n);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
+
+function updateTricky(tricky, questions, answers, today) {
+  const results = {};
+  questions.forEach((q, i) => {
+    const word = q.full || q.spoken;
+    if (!TRICKY_TYPES.includes(q.type) || !word || !answers[i]) return;
+    const r = results[word] || { correct: true, wrote: "" };
+    if (!answers[i].correct) {
+      r.correct = false;
+      const v = String(answers[i].value || "");
+      // a missing-letter answer is one letter, and "(handwritten)" is a self-check: neither is a spelling
+      if (q.type.startsWith("spell") && q.type !== "spell_missing" && v !== "(handwritten)") r.wrote = v;
+    }
+    results[word] = r;
+  });
+  const next = { ...(tricky || {}) };
+  for (const [word, r] of Object.entries(results)) {
+    const prev = next[word];
+    if (!r.correct) {
+      next[word] = { misses: ((prev && prev.misses) || 0) + 1, right: 0, due: addDaysISO(today, 1), lastRight: today, wrote: r.wrote || (prev && prev.wrote) || "" };
+    } else if (prev && prev.lastRight !== today) {
+      const right = (prev.right || 0) + 1;
+      if (right >= TRICKY_MASTERED) delete next[word];
+      else next[word] = { ...prev, right, lastRight: today, due: addDaysISO(today, right === 1 ? 2 : 4) };
+    }
+  }
+  return next;
+}
+
+// Swap up to three of the day's spelling questions for words that are due to come back.
+function addTrickyWords(questions, tricky, dateISO) {
+  const inDay = new Set(questions.map(q => q.full || q.spoken).filter(Boolean));
+  const due = Object.entries(tricky || {})
+    .filter(([w, t]) => t.due <= dateISO && !inDay.has(w))
+    .sort((a, b) => a[1].due.localeCompare(b[1].due) || b[1].misses - a[1].misses)
+    .slice(0, 3).map(([w]) => w);
+  const out = questions.slice();
+  const known = Y2_CEW.concat(Y2_SUFFIX_WORDS);
+  const slots = out.map((q, i) => i).filter(i => TRICKY_TYPES.includes(out[i].type) && !out[i].challenger)
+    .concat(out.map((q, i) => i).filter(i => !TRICKY_TYPES.includes(out[i].type) && !out[i].challenger));
+  due.forEach((word, n) => {
+    const at = slots[n];
+    if (at === undefined) return;
+    const hit = known.find(k => k.word === word);
+    const sentence = hit ? ` For example: ${hit.example}` : "";
+    out[at] = {
+      subject: "spelling", type: "spell", mode: "type", revisit: true,
+      prompt: `Let's try this one again. Spell the word you hear:`,
+      audio: `Spell the word ${word}.${sentence} Spell the word ${word}.`,
+      spoken: word, answer: word, idx: out[at].idx, challenger: false,
+    };
+  });
+  return out;
+}
+
+/* ============================ Y2 GRAMMAR, PUNCTUATION & PATTERNS ============================ */
+// Each entry: [sentence or clue, right answer, wrong answers]. Wrong answers are chosen so
+// that only one option can be right.
+const Y2_BANKS = {
+  sentenceType: {
+    subject: "grammar", prompt: "What kind of sentence is this?",
+    items: [
+      ["The cat is asleep on the mat.", "statement"], ["My bike has two wheels.", "statement"], ["We had soup for lunch.", "statement"],
+      ["Where is my other shoe?", "question"], ["Can you come to my party?", "question"], ["What time is it?", "question"],
+      ["What a huge dog that is!", "exclamation"], ["How fast you can run!", "exclamation"], ["What a lovely surprise this is!", "exclamation"],
+      ["Put your coat on the peg.", "command"], ["Close the door quietly.", "command"], ["Draw a circle on your page.", "command"],
+    ].map(([t, a]) => [t, a, ["statement", "question", "exclamation", "command"].filter(o => o !== a)]),
+  },
+  conjunction: {
+    subject: "grammar", prompt: "Which joining word fits the gap?",
+    items: [
+      ["I wore my coat ___ it was cold.", "because", ["or", "but"]],
+      ["Do you want juice ___ water?", "or", ["because", "but"]],
+      ["I have a brother ___ a sister.", "and", ["but", "because"]],
+      ["I tried to lift the box ___ it was too heavy.", "but", ["or", "if"]],
+      ["He was tired ___ he had run a long way.", "because", ["or", "but"]],
+      ["The sun was out ___ it was still chilly.", "but", ["or", "because"]],
+      ["We can play outside ___ it stops raining.", "when", ["but", "or"]],
+      ["You will get wet ___ you jump in that puddle.", "if", ["or", "but"]],
+    ],
+  },
+  commas: {
+    subject: "punctuation", prompt: "Which sentence has its commas in the right place?",
+    items: [
+      ["", "I packed socks, shoes and a hat.", ["I packed socks shoes, and a hat.", "I, packed socks shoes and a hat."]],
+      ["", "We saw lions, tigers and bears.", ["We saw, lions tigers and bears.", "We saw lions tigers and, bears."]],
+      ["", "Sam likes red, blue and green.", ["Sam, likes red blue and green.", "Sam likes, red blue and green."]],
+      ["", "I need flour, eggs and milk.", ["I need flour eggs and, milk.", "I, need flour eggs and milk."]],
+      ["", "The bag had pens, books and glue.", ["The bag, had pens books and glue.", "The bag had pens books, and glue."]],
+    ],
+  },
+  homophone: {
+    subject: "spelling", prompt: "Which word fits the gap?",
+    items: [
+      ["The fish swim in the ___.", "sea", ["see"]], ["I can ___ a rainbow.", "see", ["sea"]],
+      ["I can ___ the music.", "hear", ["here"]], ["Come over ___ and sit down.", "here", ["hear"]],
+      ["I have ___ hands.", "two", ["to", "too"]], ["We are going ___ the shop.", "to", ["two", "too"]],
+      ["Can my sister come ___?", "too", ["to", "two"]], ["The children put on ___ coats.", "their", ["there", "they're"]],
+      ["Put the box over ___.", "there", ["their", "they're"]], ["___ going to be late.", "They're", ["There", "Their"]],
+      ["A ___ buzzed around the flower.", "bee", ["be"]], ["We ___ the race yesterday.", "won", ["one"]],
+      ["The ___ is shining.", "sun", ["son"]], ["The ___ rode his horse.", "knight", ["night"]],
+      ["The wind ___ the leaves away.", "blew", ["blue"]],
+    ],
+  },
+  pattern: {
+    subject: "phonics", prompt: "Which spelling is right?",
+    items: [
+      ["I fell and hurt my ___.", "knee", ["nee", "kne"]], ["Cut it with a ___.", "knife", ["nife", "knif"]],
+      ["Tie a ___ in the rope.", "knot", ["nott", "knott"]], ["A ___ has a pointed hat.", "gnome", ["nome", "gnom"]],
+      ["Wear your watch on your ___.", "wrist", ["rist", "wirst"]], ["Please ___ the present.", "wrap", ["rap", "wrapp"]],
+      ["I can ___ my name.", "write", ["wriet", "writ"]], ["She pinned on her ___.", "badge", ["baj", "bage"]],
+      ["We walked over the ___.", "bridge", ["brige", "bridj"]], ["The ___ took huge steps.", "giant", ["jiant", "gient"]],
+      ["London is a big ___.", "city", ["sity", "citty"]], ["Draw with a ___.", "pencil", ["pensil", "pencill"]],
+      ["Put the cup on the ___.", "table", ["tabel", "tabal"]], ["A ___ lives in the desert.", "camel", ["camle", "camal"]],
+    ],
+  },
+  comparing: {
+    subject: "grammar", prompt: "Which word fits the gap?",
+    items: [
+      ["A mouse is ___ than a horse.", "smaller", ["smallest", "small"]], ["That is the ___ tree in the whole park.", "tallest", ["taller", "tall"]],
+      ["Today is ___ than yesterday.", "warmer", ["warmest", "warm"]], ["She is the ___ runner in the class.", "fastest", ["faster", "fast"]],
+      ["This bag is ___ than that one.", "heavier", ["heaviest", "heavy"]],
+    ],
+  },
+  tense: {
+    subject: "grammar", prompt: "Which word fits the gap?",
+    items: [
+      ["Yesterday we ___ to the zoo.", "went", ["go", "going"]], ["Right now Sam is ___ a book.", "reading", ["read", "reads"]],
+      ["Last week I ___ my bike.", "rode", ["ride", "riding"]], ["Every day the bird ___ in the tree.", "sings", ["singing", "sing"]],
+      ["Last night she ___ a star.", "saw", ["see", "seeing"]], ["They are ___ in the garden now.", "playing", ["played", "plays"]],
+    ],
+  },
+  contraction: {
+    subject: "punctuation", prompt: "Which is the short way to write these words?",
+    items: [
+      ["did not", "didn't", ["did'nt", "didnt"]], ["I am", "I'm", ["Im'", "I am'"]], ["cannot", "can't", ["cant", "ca'nt"]],
+      ["we are", "we're", ["wer'e", "were"]], ["it is", "it's", ["its", "its'"]], ["you will", "you'll", ["youll", "yo'ull"]],
+      ["is not", "isn't", ["is'nt", "isnt"]], ["they have", "they've", ["theyv'e", "theyve"]],
+    ],
+  },
+  nounPhrase: {
+    subject: "grammar", prompt: "Which one tells us more about a thing?",
+    items: [
+      ["", "the shiny red bike", ["ran very fast", "she is happy"]], ["", "a tall old tree", ["jumped over it", "he can swim"]],
+      ["", "the fluffy white kitten", ["sat down quickly", "we went home"]], ["", "some warm, crunchy toast", ["ate it all", "they are late"]],
+    ],
+  },
+  possessive: {
+    subject: "punctuation", prompt: "Which is right?",
+    items: [
+      ["The bone belongs to the dog.", "the dog's bone", ["the dogs bone", "the dog bone's"]],
+      ["The hat belongs to Tom.", "Tom's hat", ["Toms hat", "Tom hat's"]],
+      ["The toy belongs to the baby.", "the baby's toy", ["the babys toy", "the baby toy's"]],
+      ["The book belongs to Mum.", "Mum's book", ["Mums book", "Mum book's"]],
+    ],
+  },
+};
+
+function qY2Bank(rng, name, used) {
+  const bank = Y2_BANKS[name];
+  const [text, answer, wrong] = pickFresh(bank.items, rng, used, (x) => name + x[0] + x[1]);
+  return {
+    subject: bank.subject, type: "y2_" + name, mode: "choice",
+    prompt: bank.prompt,
+    audio: text ? `${bank.prompt} ${text.replace("___", "blank")}` : bank.prompt,
+    sentence: text || undefined,
+    answer,
+    options: shuffle([answer, ...wrong], rng),
+  };
+}
+
 /* ============================ PRESCHOOL QUESTION GENERATORS ============================ */
 // Blending practice (interactive, mode "blend"): the child turns over each letter card in
 // order to hear its sound, then blends them into the word. Rendered by <BlendCards>.
@@ -1544,6 +1724,18 @@ function qBlend(rng, term, used) {
     blendWord: item.word,
     emoji: item.emoji,
     answer: item.word,
+  };
+}
+
+// Trace a letter with a finger. Rendered by <TraceLetter>.
+function qTrace(rng, used) {
+  const letter = pickFresh(PHASE2, rng, used, (l) => l);
+  const example = PHONEME_EXAMPLE[letter] || letter;
+  return {
+    subject: "phonics", type: "trace", mode: "trace",
+    prompt: `Trace the letter at the start of "${example}" with your finger.`,
+    audio: `Trace the letter at the start of ${example}.`,
+    letter, answer: letter,
   };
 }
 
@@ -1710,7 +1902,9 @@ function generateY1Day(rng, term, subjects) {
 
 function generatePreschoolDay(rng, term, subjects) {
   const usedBlends = new Set();
+  const usedLetters = new Set();
   const generators = [
+    { subject: "phonics", make: () => qTrace(rng, usedLetters) },
     { subject: "phonics", make: () => qLetterName(rng) },
     { subject: "phonics", make: () => qInitialSound(rng) },
     { subject: "phonics", make: () => qBlend(rng, term, usedBlends) },
@@ -1743,35 +1937,22 @@ function generatePreschoolDay(rng, term, subjects) {
 }
 
 function generateY2Day(rng, term, subjects) {
-  // Phonics, grammar and punctuation still draw on the Year 1 generators for now (they're
-  // broadly pitched at KS1 and give continuity) - but spelling is now genuinely Year 2:
-  // the National Curriculum Year 2 common exception words, plus the -ment/-ness/-ful/-less/-ly
-  // suffix rule that's specific to Year 2.
-  // Spelling is the big focus: typed spellings, missing-letter spellings and the suffix rule,
-  // with the word list widening each term (see y2WordPool). `used` stops a word repeating
-  // within one day across all three.
+  // Spelling is the big focus (typed, missing-letter and suffix spellings, with the word list
+  // widening each term - see y2WordPool), alongside Year 2 grammar, punctuation and spelling
+  // patterns, more of which unlock as the year goes on. `used` stops repeats within a day.
   const pool = y2WordPool(term);
   const used = new Set();
+  const bank = (name) => ({ subject: Y2_BANKS[name].subject, make: () => qY2Bank(rng, name, used) });
   const generators = [
-    { subject: "phonics", make: () => qPhonicsGrapheme(rng) },
-    { subject: "phonics", make: () => qPhonicsFindWord(rng) },
     { subject: "spelling", make: () => qYear2CewSpell(rng, pool, used) },
     { subject: "spelling", make: () => qYear2CewSpell(rng, pool, used) },
     { subject: "spelling", make: () => qYear2Missing(rng, pool, used) },
     { subject: "spelling", make: () => qYear2Missing(rng, pool, used) },
     { subject: "spelling", make: () => qYear2Suffix(rng, used) },
-    { subject: "punctuation", make: () => qFullStopOrQuestion(rng) },
-    { subject: "punctuation", make: () => qCapital(rng) },
-    { subject: "grammar", make: () => qPlural(rng) },
-    { subject: "grammar", make: () => qSuffixIng(rng) },
+    bank("sentenceType"), bank("conjunction"), bank("commas"), bank("homophone"), bank("pattern"),
   ];
-  if (term === "summer") {
-    generators.push({ subject: "grammar", make: () => qSuffixEd(rng) });
-    generators.push({ subject: "grammar", make: () => qPrefixUn(rng) });
-    generators.push({ subject: "punctuation", make: () => qExclaim(rng) });
-    generators.push({ subject: "grammar", make: () => qConjunction(rng) });
-    generators.push({ subject: "grammar", make: () => qWordClass(rng) });
-  }
+  if (term !== "autumn") generators.push(bank("comparing"), bank("tense"), bank("contraction"), bank("nounPhrase"));
+  if (term === "summer") generators.push(bank("possessive"));
 
   const main = [];
   const shuffled = shuffle(weightedGeneratorPool(generators, subjects), rng);
@@ -1860,12 +2041,13 @@ const NEXT_TERM = { autumn: "spring", spring: "summer", summer: "summer" };
 
 function generateDay(profile, dateISO) {
   const rng = seededRng(`${profile.id}-${dateISO}`);
-  let term = getTerm(new Date(dateISO + "T00:00:00"));
+  const day = dateISO.slice(0, 10); // bonus rounds pass "2026-01-05-x1"
+  let term = getTerm(new Date(day + "T00:00:00"));
   if (isReadyForChallenge(profile)) term = NEXT_TERM[term] || term;
   const tier = getContentTier(getCurrentLevel(profile));
   if (tier === "preschool") return generatePreschoolDay(rng, term, profile.subjects);
-  if (tier === "year2") return generateY2Day(rng, term, profile.subjects);
-  return generateY1Day(rng, term, profile.subjects);
+  const questions = tier === "year2" ? generateY2Day(rng, term, profile.subjects) : generateY1Day(rng, term, profile.subjects);
+  return addTrickyWords(questions, profile.tricky, day);
 }
 
 /* ============================ UI: ROOT ============================ */
@@ -2395,12 +2577,303 @@ function HandwritingSettingsCard() {
   );
 }
 
+/* ============================ RECORDED SOUNDS ============================ */
+// A computer voice can't say a pure letter sound ("d" comes out "duh"), so a parent can record
+// each one. Recordings are trimmed, made a standard loudness and saved as small WAV clips
+// (WAV plays everywhere), on this device and - when signed in - in the family database.
+const SOUND_UNITS = ["s","a","t","p","i","n","m","d","g","o","c","k","u","b","e","l","f","h","r","ck","ll","sh","ch","th","ng","ee","oo","ai","oa","ar"];
+const SOUNDS_KEY = "english_sounds_v1";
+const soundsRef = () => firebase.database().ref(`families/${FAMILY_CODE}/english_sounds`);
+let _sounds = (() => { try { return JSON.parse(localStorage.getItem(SOUNDS_KEY) || "{}"); } catch { return {}; } })();
+const _storeSounds = () => { try { localStorage.setItem(SOUNDS_KEY, JSON.stringify(_sounds)); return true; } catch { return false; } };
+
+async function syncSounds() {
+  if (canSyncFirebase()) {
+    try {
+      const snap = await soundsRef().get();
+      _sounds = { ..._sounds, ...(snap.val() || {}) };
+      _storeSounds();
+    } catch {}
+  }
+  return _sounds;
+}
+
+async function saveSound(unit, dataUrl) {
+  if (dataUrl) _sounds[unit] = dataUrl; else delete _sounds[unit];
+  const stored = _storeSounds();
+  if (canSyncFirebase()) {
+    try { await soundsRef().child(unit).set(dataUrl || null); return "shared"; } catch {}
+  }
+  return stored ? "local" : "failed";
+}
+
+// One shared audio element: once a tap has started it, iOS lets it keep playing in a sequence.
+let _clipPlayer = null;
+function playClip(dataUrl) {
+  return new Promise(resolve => {
+    if (!_clipPlayer) _clipPlayer = new Audio();
+    const done = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(done, 4000);
+    _clipPlayer.onended = done; _clipPlayer.onerror = done;
+    _clipPlayer.src = dataUrl;
+    const playing = _clipPlayer.play();
+    if (playing) playing.catch(done);
+  });
+}
+
+function speakAndWait(text) {
+  return new Promise(resolve => {
+    if (!window.speechSynthesis) return resolve();
+    const u = _makeUtterance(text, 0.75);
+    const done = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(done, 3000);
+    u.onend = done; u.onerror = done;
+    window.speechSynthesis.speak(u);
+  });
+}
+
+// Play a list of letter sounds, then optionally the whole word. A newer call stops an older one.
+let _soundRun = 0;
+async function playSounds(units, word) {
+  const run = ++_soundRun;
+  if (window.speechSynthesis) window.speechSynthesis.cancel();
+  if (_clipPlayer) _clipPlayer.pause();
+  for (const unit of units) {
+    if (run !== _soundRun) return;
+    if (_sounds[unit]) await playClip(_sounds[unit]);
+    else await speakAndWait(soundFor(unit));
+  }
+  if (word && run === _soundRun) await speakAndWait(word);
+}
+
+// Trim the silence either side, even out the volume and encode as 16 kHz mono WAV.
+function toWavDataUrl(samples, rate) {
+  let peak = 0;
+  for (let i = 0; i < samples.length; i++) peak = Math.max(peak, Math.abs(samples[i]));
+  if (peak < 0.02) return null; // nothing but silence
+  const gate = peak * 0.08, pad = Math.round(rate * 0.04);
+  let start = 0, end = samples.length - 1;
+  while (start < end && Math.abs(samples[start]) < gate) start++;
+  while (end > start && Math.abs(samples[end]) < gate) end--;
+  start = Math.max(0, start - pad); end = Math.min(samples.length - 1, end + pad);
+  const step = rate / 16000, count = Math.min(16000 * 2, Math.floor((end - start) / step));
+  const buf = new ArrayBuffer(44 + count * 2), v = new DataView(buf);
+  const str = (at, t) => { for (let i = 0; i < t.length; i++) v.setUint8(at + i, t.charCodeAt(i)); };
+  str(0, "RIFF"); v.setUint32(4, 36 + count * 2, true); str(8, "WAVEfmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, "data"); v.setUint32(40, count * 2, true);
+  for (let i = 0; i < count; i++) {
+    const x = samples[start + Math.floor(i * step)] * (0.9 / peak);
+    v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, x)) * 32767, true);
+  }
+  let bin = "";
+  const bytes = new Uint8Array(buf);
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return "data:audio/wav;base64," + btoa(bin);
+}
+
+function SoundRecorderCard() {
+  const [unit, setUnit] = useState(null);
+  const [recording, setRecording] = useState(false);
+  const [msg, setMsg] = useState("");
+  const [, setTick] = useState(0);
+  const recorder = useRef(null);
+  const stopTimer = useRef(null);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    syncSounds().then(() => alive.current && setTick(t => t + 1));
+    return () => { alive.current = false; stop(); };
+  }, []);
+
+  const stop = () => {
+    clearTimeout(stopTimer.current);
+    if (recorder.current && recorder.current.state === "recording") recorder.current.stop();
+  };
+
+  const record = async (forUnit) => {
+    setMsg("");
+    let stream, ctx;
+    try {
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      if (ctx) ctx.close();
+      setMsg("Couldn't use the microphone. Allow it for this site and try again.");
+      return;
+    }
+    const chunks = [];
+    const rec = new MediaRecorder(stream);
+    recorder.current = rec;
+    rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+    rec.onstop = async () => {
+      stream.getTracks().forEach(t => t.stop());
+      try {
+        const bytes = await new Blob(chunks).arrayBuffer();
+        const audio = await new Promise((ok, fail) => ctx.decodeAudioData(bytes, ok, fail));
+        const wav = toWavDataUrl(audio.getChannelData(0), audio.sampleRate);
+        if (!wav) setMsg("I didn't hear anything. Try again, a bit closer.");
+        else {
+          const where = await saveSound(forUnit, wav);
+          if (alive.current) setMsg(where === "shared" ? "Saved for all your devices." : where === "local" ? "Saved on this device only." : "Couldn't save - this device is out of space.");
+          playClip(wav);
+        }
+      } catch { setMsg("That recording didn't work. Try again."); }
+      ctx.close();
+      if (alive.current) { setRecording(false); setTick(t => t + 1); }
+    };
+    rec.start();
+    setRecording(true);
+    stopTimer.current = setTimeout(stop, 3000);
+  };
+
+  const done = SOUND_UNITS.filter(u => _sounds[u]).length;
+  return (
+    <div style={{ ...S.insightCard, marginTop: 8 }}>
+      <div style={{ fontSize: 13, color: "#5a6b5f", marginBottom: 10, lineHeight: 1.4 }}>
+        Record each sound the way school says it ("d", not "duh"). Tap a letter, record, say the sound, tap stop. {done} of {SOUND_UNITS.length} recorded; the rest use the computer voice.
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+        {SOUND_UNITS.map(u => (
+          <button key={u} disabled={recording} onClick={() => { setUnit(u); setMsg(""); }}
+            style={{ minWidth: 42, padding: "8px 6px", borderRadius: 10, fontWeight: 800, fontSize: 16, cursor: "pointer",
+              background: _sounds[u] ? "#DCEFE6" : "#F5EFE6", color: "#143232",
+              border: unit === u ? "2px solid #143232" : "2px solid transparent" }}>{u}</button>
+        ))}
+      </div>
+      {unit && (
+        <div style={{ marginTop: 10 }}>
+          <button style={{ ...S.submitBtn, background: recording ? "#a23030" : "#143232" }} onClick={() => recording ? stop() : record(unit)}>
+            {recording ? `Stop (say "${unit}")` : `Record "${unit}"`}
+          </button>
+          {!recording && (
+            <div style={{ display: "flex", gap: 8 }}>
+              <button style={{ ...S.submitBtn, background: "#F5EFE6", color: "#143232" }} onClick={() => playSounds([unit])}>Play</button>
+              {_sounds[unit] && <button style={{ ...S.submitBtn, background: "#F5EFE6", color: "#a23030" }}
+                onClick={async () => { await saveSound(unit, null); setMsg("Removed."); setTick(t => t + 1); }}>Delete</button>}
+            </div>
+          )}
+        </div>
+      )}
+      {msg && <div style={{ fontSize: 12, marginTop: 6, color: "#1a6d4a" }}>{msg}</div>}
+    </div>
+  );
+}
+
+/* ============================ LETTER TRACING ============================ */
+const TRACE_SIZE = 400, TRACE_PEN = 44;
+
+function TraceLetter({ q, onTraced, onNext }) {
+  const canvasRef = useRef(null);
+  const last = useRef(null);
+  const [hasInk, setHasInk] = useState(false);
+  const [done, setDone] = useState(false);
+  const [tries, setTries] = useState(0);
+  const [note, setNote] = useState("");
+  const letter = LETTER_IMG[q.letter];
+  const w = letter.w * TRACE_SIZE / LETTER_BAND;
+
+  const point = (e) => {
+    const r = canvasRef.current.getBoundingClientRect();
+    return [(e.clientX - r.left) * TRACE_SIZE / r.width, (e.clientY - r.top) * TRACE_SIZE / r.height];
+  };
+  const line = (a, b) => {
+    const c = canvasRef.current.getContext("2d");
+    c.lineWidth = TRACE_PEN; c.lineCap = "round"; c.lineJoin = "round"; c.strokeStyle = "#D4823F";
+    c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.stroke();
+  };
+  const down = (e) => {
+    if (done) return;
+    e.preventDefault();
+    try { canvasRef.current.setPointerCapture(e.pointerId); } catch {}
+    last.current = point(e);
+    line(last.current, [last.current[0] + 0.1, last.current[1]]);
+    setHasInk(true); setNote("");
+  };
+  const move = (e) => {
+    if (!last.current) return;
+    e.preventDefault();
+    const p = point(e);
+    line(last.current, p);
+    last.current = p;
+  };
+  const up = () => { last.current = null; };
+  const clear = () => {
+    canvasRef.current.getContext("2d").clearRect(0, 0, TRACE_SIZE, TRACE_SIZE);
+    setHasInk(false);
+  };
+
+  // How much of the letter was covered, and how much of the drawing strayed outside it.
+  const score = () => new Promise(resolve => {
+    const img = new Image();
+    img.onload = () => {
+      const pixels = (spread) => {
+        const c = document.createElement("canvas");
+        c.width = c.height = TRACE_SIZE;
+        const x = c.getContext("2d");
+        const left = (TRACE_SIZE - w) / 2;
+        x.drawImage(img, left, 0, w, TRACE_SIZE);
+        for (let k = 0; spread && k < 16; k++) x.drawImage(img, left + spread * Math.cos(k * Math.PI / 8), spread * Math.sin(k * Math.PI / 8), w, TRACE_SIZE);
+        return x.getImageData(0, 0, TRACE_SIZE, TRACE_SIZE).data;
+      };
+      const core = pixels(0), near = pixels(24);
+      const ink = canvasRef.current.getContext("2d").getImageData(0, 0, TRACE_SIZE, TRACE_SIZE).data;
+      let letterPx = 0, covered = 0, inkPx = 0, outside = 0;
+      for (let i = 3; i < ink.length; i += 4) {
+        const drawn = ink[i] > 100;
+        if (core[i] > 128) { letterPx++; if (drawn) covered++; }
+        if (drawn) { inkPx++; if (near[i] <= 100) outside++; }
+      }
+      resolve({ covered: covered / letterPx, outside: inkPx ? outside / inkPx : 1 });
+    };
+    img.src = letter.src;
+  });
+
+  const check = async () => {
+    const r = await score();
+    const good = r.covered >= 0.6 && r.outside <= 0.35;
+    if (good || tries >= 2) {
+      setDone(true);
+      setNote(good ? "Brilliant tracing!" : "Good try!");
+      playSounds([q.letter]);
+      onTraced();
+    } else {
+      setTries(tries + 1);
+      setNote(r.outside > 0.35 ? "Try to stay on the grey letter." : "Go over the whole letter.");
+      clear();
+    }
+  };
+
+  return (
+    <div style={{ marginTop: 14, textAlign: "center" }}>
+      <div style={{ position: "relative", width: "100%", maxWidth: 300, margin: "0 auto", border: "2px solid #E5DDC9", borderRadius: 16, background: "#fff", overflow: "hidden" }}>
+        <img src={letter.src} alt={`letter ${q.letter}`} draggable={false}
+          style={{ position: "absolute", top: 0, left: `${(1 - w / TRACE_SIZE) * 50}%`, width: `${w / TRACE_SIZE * 100}%`, height: "100%", opacity: 0.18, pointerEvents: "none" }} />
+        <canvas ref={canvasRef} width={TRACE_SIZE} height={TRACE_SIZE} aria-label="Trace the letter here"
+          onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}
+          style={{ position: "relative", display: "block", width: "100%", touchAction: "none", userSelect: "none", WebkitUserSelect: "none", WebkitTouchCallout: "none", opacity: 0.85 }} />
+      </div>
+      {note && <div style={{ marginTop: 10, fontWeight: 700, color: done ? "#1a6d4a" : "#8A4B2A" }}>{note}</div>}
+      {!done ? (
+        <div style={{ display: "flex", gap: 8 }}>
+          <button style={{ ...S.submitBtn, background: "#F5EFE6", color: "#143232" }} onClick={clear}>Rub out</button>
+          <button style={{ ...S.submitBtn, opacity: hasInk ? 1 : 0.45 }} disabled={!hasInk} onClick={check}>Done!</button>
+        </div>
+      ) : (
+        <button style={S.submitBtn} onClick={onNext}>Next <ChevronRight size={16} /></button>
+      )}
+    </div>
+  );
+}
+
 /* ============================ BLEND CARDS ============================ */
 // Blending practice for early readers. Letter cards start face down; the child turns them
 // over one at a time, in order (each tap plays that sound), then taps "Blend it!" and the
 // cards slide together, the sounds run into the word, and a picture appears.
 function BlendCards({ q, onBlended, onNext }) {
   const units = q.units;
+  useEffect(() => { syncSounds(); }, []);
   // Size the cards to the letters; shrink them for longer words so the row fits a phone.
   const GAP = 10, PADX = 11, AVAIL = 300;
   const layout = useMemo(() => {
@@ -2416,16 +2889,16 @@ function BlendCards({ q, onBlended, onNext }) {
   const tapCard = (i) => {
     if (blended) return;
     if (i === flipped) {
-      speak(soundFor(units[i]));
+      playSounds([units[i]]);
       setFlipped(flipped + 1);
     } else if (i < flipped) {
-      speak(soundFor(units[i])); // tap a turned card to hear its sound again
+      playSounds([units[i]]); // tap a turned card to hear its sound again
     }
   };
 
   const blend = () => {
     setBlended(true);
-    speakSequence([...units.map(soundFor), q.blendWord]);
+    playSounds(units, q.blendWord);
     onBlended();
   };
 
@@ -2552,6 +3025,10 @@ function PracticeView({ profile, data, setData, onDone }) {
     }, 900);
   };
 
+  const handleTraced = () => {
+    setAnswers(prev => ({ ...prev, [idx]: { value: q.letter, correct: true } }));
+  };
+
   // Blending is a guided practice activity rather than a quiz: finishing the blend counts as
   // done, and the child moves on with the Next button when they're ready (no auto-advance).
   const handleBlended = () => {
@@ -2627,6 +3104,15 @@ function PracticeView({ profile, data, setData, onDone }) {
           <button style={S.hearBtn} onClick={() => speak(q.spoken)}>
             <Volume2 size={16} /> <span style={{ marginLeft: 6 }}>Hear it again</span>
           </button>
+        )}
+
+        {q.mode === "trace" && (
+          <TraceLetter
+            key={`${extraSeed}-${idx}`}
+            q={q}
+            onTraced={handleTraced}
+            onNext={() => setIdx(idx + 1)}
+          />
         )}
 
         {q.mode === "blend" && (
@@ -2843,6 +3329,7 @@ function DoneScreen({ profile, data, setData, answers, questions, onDone, onExtr
           ...profile,
           points: (profile.points || 0) + earned,
           streak, lastDate, subjects, days,
+          tricky: updateTricky(profile.tricky, questions, answers, today),
         },
       },
     };
@@ -2901,6 +3388,7 @@ function DoneScreen({ profile, data, setData, answers, questions, onDone, onExtr
 /* ============================ REVIEW ============================ */
 function ReviewScreen({ questions, answers, onBack }) {
   const formatPromptText = (q) => {
+    if (q.sentence) return `${q.prompt} "${q.sentence}"`;
     // Build a readable prompt that includes any embedded word
     if (q.word) return `${q.prompt} (${q.word})`;
     if (q.spoken) return `${q.prompt} (${q.spoken})`;
@@ -3115,6 +3603,26 @@ function ResultsView({ profile, onBack }) {
             </div>
           )}
         </div>
+      )}
+
+      {Object.keys(profile.tricky || {}).length > 0 && (
+        <>
+          <div style={S.sectionTitle}>Words to practise</div>
+          {Object.entries(profile.tricky).sort((a, b) => b[1].misses - a[1].misses).map(([word, t]) => (
+            <div key={word} style={S.subjectRow}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <span style={{ fontWeight: 800, fontSize: 18 }}>{word}</span>
+                <span style={{ letterSpacing: 3, color: "#3DAA7C" }} aria-label={`${t.right || 0} of 3 times right`}>
+                  {"\u25CF".repeat(t.right || 0)}{"\u25CB".repeat(Math.max(0, 3 - (t.right || 0)))}
+                </span>
+              </div>
+              <div style={{ fontSize: 12, color: "#5a6b5f", marginTop: 2 }}>
+                Missed {t.misses} {t.misses === 1 ? "time" : "times"}{t.wrote ? `, last written as "${t.wrote}"` : ""}
+              </div>
+            </div>
+          ))}
+          <div style={{ fontSize: 12, color: "#5a6b5f", marginBottom: 12 }}>A word leaves this list once it is spelt right on three different days.</div>
+        </>
       )}
 
       <div style={S.sectionTitle}>By subject</div>
@@ -3759,6 +4267,9 @@ function PhonicsSettingsView({ profile, data, setData, onBack }) {
           </>
         )}
       </div>
+
+      <div style={S.sectionTitle}>Letter sounds</div>
+      <SoundRecorderCard />
 
       <div style={S.sectionTitle}>Handwriting marking</div>
       <HandwritingSettingsCard />
