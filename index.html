@@ -485,21 +485,31 @@ const sample = (arr, n, rng) => shuffle(arr, rng).slice(0, n);
 // system falling back to Australian (en-AU) or American (en-US) voices, which it
 // does by default on many devices when no en-GB voice is explicitly selected.
 let _cachedVoice = null;
-let _userVoiceName = null;
+// Remembered in localStorage too, so the reading books use the chosen voice even if the
+// phonics screens haven't been opened in this visit.
+let _userVoiceName = (() => { try { return localStorage.getItem("english_minutes_voice") || null; } catch { return null; } })();
 
 const setUserVoice = (name) => {
   _userVoiceName = name || null;
   _cachedVoice = null; // force re-pick on next speak
+  try {
+    if (name) localStorage.setItem("english_minutes_voice", name);
+    else localStorage.removeItem("english_minutes_voice");
+  } catch {}
 };
+
+// Apple also lists robotic "Eloquence" voices (Eddy, Flo, Grandma, Rocko...) and joke
+// voices under English. They must never be picked automatically or offered in Settings.
+const isNoveltyVoice = (v) => /eloquence|com\.apple\.speech\.synthesis/i.test(v.voiceURI || "");
 
 const listBritishVoices = () => {
   if (typeof window === "undefined" || !window.speechSynthesis) return [];
   const voices = window.speechSynthesis.getVoices() || [];
-  return voices.filter(v =>
+  return voices.filter(v => !isNoveltyVoice(v) && (
     v.lang === "en-GB" ||
     v.lang === "en_GB" ||
     /united kingdom|great britain|british|\buk english\b/i.test(v.name)
-  );
+  ));
 };
 
 const _pickVoice = () => {
@@ -516,17 +526,17 @@ const _pickVoice = () => {
   // HARD FILTER: only true British English voices
   let britishVoices = listBritishVoices();
 
-  // Apple devices ship each voice in quality tiers - Compact (the small, robotic default),
-  // Enhanced and Premium (much clearer, but a manual download in Settings) - and the tier is
-  // only visible in the voiceURI/name, e.g. "com.apple.voice.premium.en-GB.Serena". Prefer
-  // the best tier that's installed, so a downloaded Premium voice is used over Compact.
-  // Non-Apple voices (Google, Microsoft) count as Enhanced.
+  // Apple devices ship each voice in quality tiers - Compact (the small default), Enhanced
+  // and Premium (much clearer, but a manual download in Settings) - and the tier is only
+  // visible in the voiceURI/name. Prefer the best one installed. Non-Apple voices (Google,
+  // Microsoft) rank with Enhanced.
   const tierOf = (v) => {
     const id = `${v.voiceURI || ""} ${v.name || ""}`;
-    if (/premium/i.test(id)) return 3;
-    if (/enhanced/i.test(id)) return 2;
-    if (/compact/i.test(id)) return 0;
-    return /^com\.apple\./i.test(v.voiceURI || "") ? 1 : 2;
+    if (/premium/i.test(id)) return 4;
+    if (/enhanced/i.test(id)) return 3;
+    if (/super-compact/i.test(id)) return 0;
+    if (/^com\.apple\./i.test(v.voiceURI || "")) return 1;
+    return 3;
   };
   const bestTier = britishVoices.reduce((m, v) => Math.max(m, tierOf(v)), 0);
   britishVoices = britishVoices.filter(v => tierOf(v) === bestTier);
@@ -559,9 +569,10 @@ const _pickVoice = () => {
 
   // No British voice available - fall back to American (closer to British than Australian)
   // but EXPLICITLY skip en-AU
-  const enUS = voices.find(v => v.lang === "en-US");
+  const usable = voices.filter(v => !isNoveltyVoice(v));
+  const enUS = usable.find(v => v.lang === "en-US");
   if (enUS) return enUS;
-  return voices.find(v => v.lang && v.lang.startsWith("en") && v.lang !== "en-AU") || null;
+  return usable.find(v => v.lang && v.lang.startsWith("en") && v.lang !== "en-AU") || null;
 };
 
 if (typeof window !== "undefined" && window.speechSynthesis) {
@@ -592,6 +603,9 @@ const _makeUtterance = (text, rate) => {
   u.volume = 1.0;
   return u;
 };
+
+// The reading books live in a separate scope; this lets them use the same voice choice.
+window._pickEnglishVoice = () => _pickVoice();
 
 const speak = (text) => {
   if (typeof window === "undefined" || !window.speechSynthesis) return;
@@ -2157,6 +2171,230 @@ function schoolLettersWidth(text, height, gap = 2) {
     (w, ch, i) => w + (LETTER_IMG[ch] ? Math.round(LETTER_IMG[ch].w * scale) : height * 0.5) + (i ? gap : 0), 0);
 }
 
+/* ============================ HANDWRITING ============================ */
+// The child writes a spelling with a finger; an AI model copies out the letters it sees, and
+// the app (not the AI) compares them with the word. The AI is never told the target word, so
+// it can't "helpfully" read a misspelling as correct. Without a key or signal, the child
+// checks their own writing against the word ("look, cover, write, check").
+const HW_KEY = "reading_app_anthropic_key"; // same key and format the reading app stores
+const HW_MODEL = "claude-haiku-5-5";
+const hwKeyRef = () => firebase.database().ref(`families/${FAMILY_CODE}/reading/${HW_KEY}`);
+
+async function loadHandwritingKey() {
+  try {
+    const local = JSON.parse(localStorage.getItem(HW_KEY) || '""');
+    if (local) return local;
+  } catch {}
+  if (!canSyncFirebase()) return "";
+  try {
+    const snap = await hwKeyRef().get();
+    const key = snap.exists() ? JSON.parse(snap.val()) : "";
+    if (key) localStorage.setItem(HW_KEY, JSON.stringify(key));
+    return key || "";
+  } catch { return ""; }
+}
+
+async function saveHandwritingKey(key) {
+  try { localStorage.setItem(HW_KEY, JSON.stringify(key)); } catch {}
+  if (canSyncFirebase()) {
+    try { await hwKeyRef().set(JSON.stringify(key)); } catch {}
+  }
+}
+
+async function readHandwriting(pngBase64, key) {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 15000);
+  try {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      signal: abort.signal,
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": key,
+        "anthropic-version": "2023-06-01",
+        "anthropic-dangerous-direct-browser-access": "true",
+      },
+      body: JSON.stringify({
+        model: HW_MODEL,
+        max_tokens: 300,
+        thinking: { type: "disabled" },
+        output_config: { format: { type: "json_schema", schema: {
+          type: "object",
+          properties: {
+            letters: { type: "array", items: { type: "string" } },
+            unclear: { type: "boolean" },
+          },
+          required: ["letters", "unclear"],
+          additionalProperties: false,
+        } } },
+        messages: [{ role: "user", content: [
+          { type: "image", source: { type: "base64", media_type: "image/png", data: pngBase64 } },
+          { type: "text", text: "A young child wrote this with a finger. Copy out exactly the letters that are written, one per array item, left to right. It may be a spelling mistake or not a real word: never correct, complete or guess a word. A backwards letter counts as that letter. If any letter cannot be identified, or there is no writing, set unclear to true." },
+        ] }],
+      }),
+    });
+    if (!res.ok) throw new Error(res.status === 401 ? "The API key wasn't accepted." : `Couldn't read it (error ${res.status}).`);
+    const data = await res.json();
+    const block = (data.content || []).find(b => b.type === "text");
+    const out = JSON.parse(block.text);
+    const text = out.letters.join("").replace(/\s+/g, "").toLowerCase();
+    return { text, unclear: out.unclear || !text };
+  } finally { clearTimeout(timer); }
+}
+
+const PAD_W = 600, PAD_H = 260;
+
+function WritingPad({ answer, onMarked }) {
+  const canvasRef = useRef(null);
+  const last = useRef(null);
+  const alive = useRef(true);
+  const [hasInk, setHasInk] = useState(false);
+  const [stage, setStage] = useState("write"); // write | reading | confirm | self | done
+  const [read, setRead] = useState("");
+  const [note, setNote] = useState("");
+
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+
+  const point = (e) => {
+    const r = canvasRef.current.getBoundingClientRect();
+    return [(e.clientX - r.left) * PAD_W / r.width, (e.clientY - r.top) * PAD_H / r.height];
+  };
+  const line = (a, b) => {
+    const c = canvasRef.current.getContext("2d");
+    c.lineWidth = 9; c.lineCap = "round"; c.lineJoin = "round"; c.strokeStyle = "#143232";
+    c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.stroke();
+  };
+  const down = (e) => {
+    if (stage !== "write") return;
+    e.preventDefault();
+    try { canvasRef.current.setPointerCapture(e.pointerId); } catch {}
+    last.current = point(e);
+    line(last.current, [last.current[0] + 0.1, last.current[1]]); // a tap leaves a dot (i, j)
+    setHasInk(true);
+    setNote("");
+  };
+  const move = (e) => {
+    if (!last.current) return;
+    e.preventDefault();
+    const p = point(e);
+    line(last.current, p);
+    last.current = p;
+  };
+  const up = () => { last.current = null; };
+
+  const clear = () => {
+    canvasRef.current.getContext("2d").clearRect(0, 0, PAD_W, PAD_H);
+    setHasInk(false); setStage("write"); setRead("");
+  };
+
+  // Just the ink on white - the ruled lines are drawn behind the canvas, not sent.
+  const snapshot = () => {
+    const c = document.createElement("canvas");
+    c.width = PAD_W; c.height = PAD_H;
+    const x = c.getContext("2d");
+    x.fillStyle = "#fff"; x.fillRect(0, 0, PAD_W, PAD_H);
+    x.drawImage(canvasRef.current, 0, 0);
+    return c.toDataURL("image/png").split(",")[1];
+  };
+
+  const check = async () => {
+    const image = snapshot();
+    setStage("reading"); setNote("");
+    const key = await loadHandwritingKey();
+    if (!alive.current) return;
+    if (!key) { setStage("self"); return; }
+    try {
+      const out = await readHandwriting(image, key);
+      if (!alive.current) return;
+      if (out.unclear) {
+        clear();
+        setNote("I couldn't read that clearly. Have another go, nice and big!");
+      } else {
+        setRead(out.text); setStage("confirm");
+      }
+    } catch (e) {
+      if (!alive.current) return;
+      setNote(e && e.name !== "AbortError" && e.message && !/fetch|load failed/i.test(e.message) ? e.message : "No connection to the reader.");
+      setStage("self");
+    }
+  };
+
+  const mark = (value, correct) => { setStage("done"); onMarked(value, correct); };
+  const half = { ...S.submitBtn, marginTop: 0 };
+  const ghost = { ...half, background: "#F5EFE6", color: "#143232", border: "1px solid #E5DDC9" };
+  const row = { display: "flex", gap: 8, marginTop: 10 };
+
+  return (
+    <div style={{ marginTop: 12 }}>
+      <div style={{ position: "relative", border: "2px solid #E5DDC9", borderRadius: 14, background: "#fff", overflow: "hidden" }}>
+        <div style={{ position: "absolute", left: 0, right: 0, top: "40%", borderTop: "2px dashed #D9E4E0" }} />
+        <div style={{ position: "absolute", left: 0, right: 0, top: "70%", borderTop: "2px solid #E6A9A0" }} />
+        <canvas
+          ref={canvasRef} width={PAD_W} height={PAD_H}
+          aria-label="Write the word here"
+          onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}
+          style={{ position: "relative", display: "block", width: "100%", touchAction: "none", userSelect: "none", WebkitUserSelect: "none", WebkitTouchCallout: "none" }}
+        />
+      </div>
+
+      {note && <div style={{ marginTop: 8, fontSize: 13, color: "#8A4B2A", fontWeight: 600 }}>{note}</div>}
+
+      {stage === "write" && (
+        <div style={row}>
+          <button style={ghost} onClick={clear}>Rub out</button>
+          <button style={{ ...half, opacity: hasInk ? 1 : 0.45 }} disabled={!hasInk} onClick={check}>Check it</button>
+        </div>
+      )}
+      {stage === "reading" && <div style={{ marginTop: 12, textAlign: "center", fontWeight: 600, color: "#5C6F66" }}>Reading your writing...</div>}
+      {stage === "confirm" && (
+        <div style={{ textAlign: "center", marginTop: 10 }}>
+          <div style={{ fontSize: 13, color: "#5C6F66" }}>I read</div>
+          <div style={{ fontSize: 32, fontWeight: 800, letterSpacing: 2, color: "#143232" }}>{read}</div>
+          <div style={row}>
+            <button style={ghost} onClick={clear}>That's not what I wrote</button>
+            <button style={half} onClick={() => mark(read, read === String(answer).toLowerCase())}>Yes, that's it</button>
+          </div>
+        </div>
+      )}
+      {stage === "self" && (
+        <div style={{ textAlign: "center", marginTop: 10 }}>
+          <div style={{ fontSize: 13, color: "#5C6F66" }}>Check it yourself. The word is</div>
+          <div style={{ fontSize: 32, fontWeight: 800, letterSpacing: 2, color: "#143232" }}>{answer}</div>
+          <div style={row}>
+            <button style={ghost} onClick={() => mark("(handwritten)", false)}>Not quite</button>
+            <button style={half} onClick={() => mark(String(answer), true)}>I got it right</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function HandwritingSettingsCard() {
+  const [key, setKey] = useState("");
+  const [saved, setSaved] = useState(false);
+  const [msg, setMsg] = useState("");
+  useEffect(() => { loadHandwritingKey().then(k => setSaved(!!k)); }, []);
+  const save = async (value) => {
+    await saveHandwritingKey(value);
+    setKey(""); setSaved(!!value);
+    setMsg(value ? "Saved." : "Removed.");
+  };
+  return (
+    <div style={{ ...S.insightCard, marginTop: 8 }}>
+      <div style={{ fontSize: 13, color: "#5a6b5f", marginBottom: 8, lineHeight: 1.4 }}>
+        {saved ? "Automatic marking of handwritten spellings is on." : "Add an Anthropic API key to mark handwritten spellings automatically. Without one, your child checks their own writing."}
+        {" "}Get a key at console.anthropic.com and set a low monthly spend limit there.
+      </div>
+      <input type="password" value={key} onChange={(e) => setKey(e.target.value)} placeholder="sk-ant-..."
+        autoCapitalize="none" autoCorrect="off" spellCheck="false" style={S.typeInput} />
+      <button style={{ ...S.submitBtn, opacity: key.trim() ? 1 : 0.45 }} disabled={!key.trim()} onClick={() => save(key.trim())}>Save key</button>
+      {saved && <button style={{ ...S.submitBtn, background: "#F5EFE6", color: "#143232" }} onClick={() => save("")}>Remove key</button>}
+      {msg && <div style={{ fontSize: 12, marginTop: 6, color: "#1a6d4a" }}>{msg}</div>}
+    </div>
+  );
+}
+
 /* ============================ BLEND CARDS ============================ */
 // Blending practice for early readers. Letter cards start face down; the child turns them
 // over one at a time, in order (each tap plays that sound), then taps "Blend it!" and the
@@ -2281,6 +2519,12 @@ function PracticeView({ profile, data, setData, onDone }) {
   const [typed, setTyped] = useState("");
   const [showFeedback, setShowFeedback] = useState(false);
   const inputRef = useRef(null);
+  // How spellings are answered: handwriting (default) or typing, remembered per device.
+  const [answerBy, setAnswerBy] = useState(() => { try { return localStorage.getItem("english_minutes_answer_by") || "write"; } catch { return "write"; } });
+  const chooseAnswerBy = (how) => {
+    setAnswerBy(how);
+    try { localStorage.setItem("english_minutes_answer_by", how); } catch {}
+  };
   const q = questions[idx];
   const isExtra = extraSeed > 0;
 
@@ -2312,6 +2556,18 @@ function PracticeView({ profile, data, setData, onDone }) {
   // done, and the child moves on with the Next button when they're ready (no auto-advance).
   const handleBlended = () => {
     setAnswers(prev => ({ ...prev, [idx]: { value: q.blendWord, correct: true } }));
+  };
+
+  const canWrite = !!q && ["spell", "spell_hfw", "spell_suffix"].includes(q.type);
+  const writing = canWrite && answerBy === "write";
+
+  const handleWritten = (value, correct) => {
+    setAnswers(prev => ({ ...prev, [idx]: { value, correct } }));
+    setShowFeedback(true);
+    setTimeout(() => {
+      setShowFeedback(false);
+      setIdx(idx + 1);
+    }, correct ? 1400 : 2800);
   };
 
   const handleType = () => {
@@ -2405,7 +2661,29 @@ function PracticeView({ profile, data, setData, onDone }) {
           </div>
         )}
 
-        {q.mode === "type" && (
+        {canWrite && !showFeedback && (
+          <button onClick={() => chooseAnswerBy(writing ? "type" : "write")}
+            style={{ background: "none", border: "none", color: "#2A8AB8", fontWeight: 600, fontSize: 13, padding: "8px 0 0", cursor: "pointer" }}>
+            {writing ? "Type it instead" : "Write it with your finger instead"}
+          </button>
+        )}
+
+        {writing && (
+          <>
+            <WritingPad key={`${extraSeed}-${idx}`} answer={q.answer} onMarked={handleWritten} />
+            {showFeedback && answers[idx] && (
+              <div style={{ ...S.feedback, color: answers[idx].correct ? "#1a6d4a" : "#a23030", marginTop: 12 }}>
+                {answers[idx].correct ? (
+                  <><Check size={16} /> <span style={{ marginLeft: 6 }}>Brilliant!</span></>
+                ) : (
+                  <><X size={16} /> <span style={{ marginLeft: 6 }}>The answer was "{q.answer}"</span></>
+                )}
+              </div>
+            )}
+          </>
+        )}
+
+        {q.mode === "type" && !writing && (
           <div style={{ marginTop: 18 }}>
             <input
               ref={inputRef}
@@ -3481,6 +3759,9 @@ function PhonicsSettingsView({ profile, data, setData, onBack }) {
           </>
         )}
       </div>
+
+      <div style={S.sectionTitle}>Handwriting marking</div>
+      <HandwritingSettingsCard />
 
       <div style={S.sectionTitle}>Backup & sync</div>
       <GoogleSignInCard />
@@ -7698,12 +7979,10 @@ function useSpeech() {
     window.speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(text);
     u.rate = 0.85;
-    u.pitch = 1.05;
+    u.pitch = 1.0;
     u.lang = "en-GB";
-    // Try to pick a British voice
-    const voices = window.speechSynthesis.getVoices();
-    const british = voices.find(v => v.lang === "en-GB") || voices.find(v => v.lang?.startsWith("en"));
-    if (british) u.voice = british;
+    const voice = window._pickEnglishVoice && window._pickEnglishVoice();
+    if (voice) { u.voice = voice; u.lang = voice.lang; }
     u.onstart = () => setSpeaking(true);
     u.onend = () => setSpeaking(false);
     u.onerror = () => setSpeaking(false);
@@ -8159,7 +8438,7 @@ function ReadingSettingsView({ apiKey, model, syncMode, onSaveKey, onSaveModel, 
         <ArrowLeft size={16}/> Back
       </button>
       <h1 style={{ ...S.h1, fontSize: 32, margin: "18px 0 6px" }}>Settings</h1>
-      <p style={S.subtitle}>Add your Anthropic API key below to generate this week's story.</p>
+      <p style={S.subtitle}>The API key below is used to read handwritten spellings in Phonics &amp; Spelling.</p>
 
       <div style={{ ...S.settingsCard, marginTop: 16 }}>
         <label style={S.settingsLabel}>Anthropic API Key</label>
